@@ -19,6 +19,14 @@ warnings.filterwarnings("ignore", message=".*torchcodec.*")
 MODELS = Path(__file__).resolve().parent / "models"
 os.environ.setdefault("HF_HUB_CACHE", str(MODELS / "hf"))
 os.environ.setdefault("TORCH_HOME", str(MODELS / "torch"))
+os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+
+if os.name == "nt":
+    # Creating symlinks on Windows needs admin rights or Developer Mode, and huggingface_hub's
+    # detection can misjudge it (WinError 1314). Always copy into the cache instead.
+    import huggingface_hub.file_download as _hf_fd
+
+    _hf_fd.are_symlinks_supported = lambda *a, **k: False
 
 
 def hf_token() -> str | None:
@@ -50,14 +58,38 @@ def run(args) -> dict:
     audio = whisperx.load_audio(str(args.audio))
     duration = len(audio) / 16000
 
-    asr_options = {"beam_size": args.beam_size}
-    if args.prompt:
-        asr_options["initial_prompt"] = args.prompt
-    model = whisperx.load_model(
-        args.model, device, compute_type=compute, language=args.language, asr_options=asr_options
-    )
     print("[1/3] transcribing ...")
-    result = model.transcribe(audio, batch_size=args.batch_size, language=args.language, print_progress=True)
+    if args.batched:
+        # Fast, but batched decoding can silently drop speech in dense 30 s chunks.
+        asr_options = {"beam_size": args.beam_size}
+        if args.prompt:
+            asr_options["initial_prompt"] = args.prompt
+        model = whisperx.load_model(
+            args.model, device, compute_type=compute, language=args.language, asr_options=asr_options
+        )
+        result = model.transcribe(audio, batch_size=args.batch_size, language=args.language, print_progress=True)
+    else:
+        # Default: sequential faster-whisper decoding with Silero VAD. Slower, but complete,
+        # and VAD stops hallucinated text in silent stretches.
+        from faster_whisper import WhisperModel
+
+        model = WhisperModel(args.model, device=device, compute_type=compute)
+        segs, info = model.transcribe(
+            audio,
+            language=args.language,
+            beam_size=args.beam_size,
+            initial_prompt=args.prompt,
+            hotwords=args.hotwords,
+            # Conditioning on previous text causes style drift (lost casing/punctuation)
+            # and repetition loops on long recordings.
+            condition_on_previous_text=False,
+            vad_filter=True,
+            vad_parameters={"min_silence_duration_ms": 500},
+        )
+        result = {"segments": [], "language": info.language}
+        for s in segs:
+            result["segments"].append({"start": s.start, "end": s.end, "text": s.text.strip()})
+            print(f"  {100 * s.end / duration:5.1f}%  [{s.start:7.1f}] {s.text.strip()[:70]}", flush=True)
     language = result["language"]
     free(model)
 
@@ -111,20 +143,74 @@ def ts(sec: float, srt: bool = False) -> str:
     return f"{h}:{m:02}:{s:02}" if h else f"{m:02}:{s:02}"
 
 
+END = (".", "?", "!")
+
+
+def smooth_boundaries(turns: list[dict], max_words: int = 3) -> list[dict]:
+    """Fix speaker changes that land a word or two off, which happens when diarization and
+    word timestamps disagree by a fraction of a second.
+
+    - A turn that starts with a short fragment ending a sentence ("to you? So, ...") while the
+      previous turn ends mid-sentence: the fragment goes back to the previous speaker.
+    - A turn that ends with a short fragment after its last sentence end ("... rolling. Do")
+      while the next turn starts lowercase: the fragment moves to the next speaker.
+    """
+    for i in range(1, len(turns)):
+        prev, cur = turns[i - 1], turns[i]
+        words = cur["text"].split()
+        if prev["text"].rstrip().endswith(END):
+            continue
+        for n in range(1, min(max_words, len(words) - 1) + 1):
+            if words[n - 1].endswith(END):
+                prev["text"] += " " + " ".join(words[:n])
+                cur["text"] = " ".join(words[n:])
+                break
+    for i in range(len(turns) - 1):
+        cur, nxt = turns[i], turns[i + 1]
+        words = cur["text"].split()
+        nxt_first = nxt["text"].lstrip()[:1]
+        if not nxt_first or not nxt_first.islower() or cur["text"].rstrip().endswith(END):
+            continue
+        for n in range(1, min(max_words, len(words) - 1) + 1):
+            if words[-n - 1].endswith(END):
+                nxt["text"] = " ".join(words[-n:]) + " " + nxt["text"]
+                cur["text"] = " ".join(words[:-n])
+                break
+    merged = []
+    for t in turns:
+        if not t["text"].strip():
+            continue
+        if merged and merged[-1]["speaker"] == t["speaker"]:
+            merged[-1]["text"] += " " + t["text"]
+        else:
+            merged.append(t)
+    return merged
+
+
 def render(data: dict, out: Path, names: dict[str, str], title: str | None):
     segs = data["segments"]
     label = lambda s: names.get(s.get("speaker") or "UNKNOWN", s.get("speaker") or "UNKNOWN")
 
+    # Build turns from word-level speakers, so a speaker change inside a segment splits the turn.
+    # Words without timing (e.g. some numbers) inherit the previous word's speaker.
     turns = []
+    cur = None
     for s in segs:
         if not s["text"]:
             continue
-        if turns and turns[-1]["speaker"] == label(s):
-            turns[-1]["text"] += " " + s["text"]
-            turns[-1]["end"] = s["end"]
-        else:
-            turns.append({"speaker": label(s), "start": s["start"], "end": s["end"], "text": s["text"]})
+        words = s.get("words") or [{"word": s["text"], "start": s["start"], "end": s["end"], "speaker": s.get("speaker")}]
+        for w in words:
+            spk = w.get("speaker") or (cur and cur["raw"]) or s.get("speaker") or "UNKNOWN"
+            start = w.get("start", (cur or {}).get("end", s["start"]))
+            end = w.get("end", start)
+            if cur and cur["raw"] == spk:
+                cur["text"] += " " + w["word"]
+                cur["end"] = end
+            else:
+                cur = {"raw": spk, "speaker": names.get(spk, spk), "start": start, "end": end, "text": w["word"]}
+                turns.append(cur)
 
+    turns = smooth_boundaries(turns)
     speakers = sorted({t["speaker"] for t in turns})
     lines = [
         f"# {title or data['source']}",
@@ -155,12 +241,14 @@ def main():
     ap.add_argument("--model", default="large-v3")
     ap.add_argument("--language", default=None, help="e.g. en; auto-detect if omitted")
     ap.add_argument("--prompt", help="initial prompt: names and domain terms to bias spelling")
-    ap.add_argument("--speakers", type=int, help="exact speaker count (most accurate if known)")
+    ap.add_argument("--hotwords", help="names/terms to boost in every window, e.g. 'Ryan, AppSheet, HIPAA'")
+    ap.add_argument("--speakers",type=int, help="exact speaker count (most accurate if known)")
     ap.add_argument("--min-speakers", type=int)
     ap.add_argument("--max-speakers", type=int)
     ap.add_argument("--names", help='relabel, e.g. "SPEAKER_00=Alice,SPEAKER_01=Bob"')
     ap.add_argument("--title", help="markdown heading")
     ap.add_argument("--from-json", action="store_true", help="re-render from <stem>.json without running models")
+    ap.add_argument("--batched", action="store_true", help="faster batched decoding (may drop speech)")
     ap.add_argument("--batch-size", type=int, default=16)
     ap.add_argument("--beam-size", type=int, default=5)
     ap.add_argument("--compute-type", help="float16 (default on GPU), int8_float16, int8")

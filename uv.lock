@@ -3202,6 +3202,7 @@ name = "transcribe"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
+    { name = "hf-xet" },
     { name = "torch" },
     { name = "torchaudio" },
     { name = "whisperx" },
@@ -3209,6 +3210,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
+    { name = "hf-xet", specifier = ">=1.8.2" },
     { name = "torch", index = "https://download.pytorch.org/whl/cu128" },
     { name = "torchaudio", index = "https://download.pytorch.org/whl/cu128" },
     { name = "whisperx" },
