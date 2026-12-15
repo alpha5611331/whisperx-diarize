@@ -4,9 +4,9 @@ Local speech-to-text with speaker diarization: [WhisperX](https://github.com/m-b
 
 ```
 uv sync
-uv run transcribe.py meeting.m4a --language en --speakers 2 -o out/meeting
-uv run transcribe.py meeting.m4a --prompt "Alice, Bob, Kubernetes, PostgreSQL" --speakers 2
-uv run transcribe.py meeting.m4a -o out/meeting --from-json --names "SPEAKER_00=Alice,SPEAKER_01=Bob"
+uv run whisperx_diarize.py meeting.m4a --language en --speakers 2 -o out/meeting
+uv run whisperx_diarize.py meeting.m4a --prompt "Alice, Bob, Kubernetes, PostgreSQL" --speakers 2
+uv run whisperx_diarize.py meeting.m4a -o out/meeting --from-json --names "SPEAKER_00=Alice,SPEAKER_01=Bob"
 ```
 
 Writes `<stem>.json` (segments with word timestamps and speakers), `<stem>.md` (speaker turns with timestamps) and `<stem>.srt`.
