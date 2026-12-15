@@ -1,5 +1,5 @@
 [project]
-name = "transcribe"
+name = "whisperx-diarize"
 version = "0.1.0"
 description = "Local speech-to-text with speaker diarization (WhisperX + pyannote)"
 requires-python = ">=3.10,<3.13"

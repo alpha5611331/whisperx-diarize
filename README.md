@@ -1,4 +1,4 @@
-# transcribe
+# whisperx-diarize
 
 Local speech-to-text with speaker diarization: [WhisperX](https://github.com/m-bain/whisperX) (Whisper large-v3 + word alignment) and pyannote `speaker-diarization-community-1`. Runs on the GPU (CUDA 12.8 torch, works on Blackwell).
 
